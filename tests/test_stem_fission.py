@@ -125,6 +125,24 @@ class EncoderTest(unittest.TestCase):
 
 
 class StemSeparatorTest(unittest.TestCase):
+    def test_chunk_progress_and_interruption(self) -> None:
+        separator = StemSeparator(NoFeatures(), {("a",): Identity()}, ["a"], extend_edges=False)
+        song = torch.randn(2, 2 * CHUNK_LENGTH)
+        updates = []
+
+        def report(done, total):
+            updates.append((done, total))
+            if done == 1:
+                raise InterruptedError
+
+        with self.assertRaises(InterruptedError):
+            separator.separate(song, SAMPLE_RATE, progress=report)
+        self.assertEqual(updates, [(0, 3), (1, 3)])
+        updates.clear()
+        stems = separator.separate(song, SAMPLE_RATE, progress=lambda n, total: updates.append((n, total)))
+        self.assertEqual(updates, [(0, 3), (1, 3), (2, 3), (3, 3)])
+        torch.testing.assert_close(stems["a"], song)
+
     def test_overlapping_chunks_add_up_to_the_song(self) -> None:
         for extend_edges in (True, False):
             separator = StemSeparator(NoFeatures(), {("a",): Identity()}, ["a"], extend_edges=extend_edges)

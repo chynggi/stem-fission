@@ -5,7 +5,7 @@
 
 """Separation of whole songs."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
 
@@ -110,15 +110,18 @@ class StemSeparator:
         return next(self.encoder.parameters()).device
 
     @torch.inference_mode()
-    def separate(self, waveform: Tensor, sample_rate: int) -> dict[str, Tensor]:
+    def separate(
+        self, waveform: Tensor, sample_rate: int, *, progress: Callable[[int, int], None] | None = None
+    ) -> dict[str, Tensor]:
         """Separates ``waveform`` [channels, samples] into stereo stems of the same length and sample rate.
 
         Mono input is treated as stereo with two equal channels.
+        progress receives (completed chunks, total chunks) before inference and after each chunk.
         """
         if waveform.ndim != 2 or waveform.shape[0] not in (1, CHANNELS) or waveform.shape[1] == 0:
             raise ValueError(f"expected a mono or stereo waveform [channels, samples], got {list(waveform.shape)}")
         waveform = waveform.to("cpu", torch.float32).expand(CHANNELS, -1)
-        estimates = self._separate_song(self._resample(waveform, sample_rate, SAMPLE_RATE))
+        estimates = self._separate_song(self._resample(waveform, sample_rate, SAMPLE_RATE), progress)
         stems = {}
         for stem, estimate in estimates.items():
             estimate = self._resample(estimate, SAMPLE_RATE, sample_rate)
@@ -140,7 +143,7 @@ class StemSeparator:
             beta=14.77,
         ).cpu()
 
-    def _separate_song(self, mixture: Tensor) -> dict[str, Tensor]:
+    def _separate_song(self, mixture: Tensor, progress: Callable[[int, int], None] | None) -> dict[str, Tensor]:
         """Separates ``mixture`` [channels, samples] at ``SAMPLE_RATE`` into stems of the same shape."""
         samples = mixture.shape[-1]
         hop = CHUNK_LENGTH // self.overlap
@@ -156,12 +159,16 @@ class StemSeparator:
         names = [stem for stems in self.separators for stem in stems]
         total = torch.zeros(len(names), *mixture.shape)
         weight = torch.zeros(mixture.shape[-1])
-        for start in starts:
+        if progress is not None:
+            progress(0, len(starts))
+        for done, start in enumerate(starts, 1):
             end = min(start + CHUNK_LENGTH, mixture.shape[-1])
             window = self._window(end - start, first=start == 0, last=end == mixture.shape[-1])
             estimates = window * self._separate_chunk(mixture[:, start:end].to(self.device))
             total[..., start:end] += estimates.cpu()
             weight[start:end] += window.cpu()
+            if progress is not None:
+                progress(done, len(starts))
         return dict(zip(names, (total / weight)[..., padding : padding + samples]))
 
     def _window(self, length: int, first: bool, last: bool) -> Tensor:
