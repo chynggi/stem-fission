@@ -117,6 +117,13 @@ def _sdpa_context(backend: str):
     return nullcontext() if backend == "auto" else sdpa_kernel(_SDPA_BACKENDS[backend])
 
 
+def _unsupported_sdpa(backend: str, error: Exception) -> bool:
+    return backend in _SDPA_BACKENDS and any(
+        text in str(error).lower() for text in
+        ("no available kernel", "no viable backend", "no execution plans support the graph")
+    )
+
+
 def baseline_report(target: str) -> dict | None:
     """Return the unmeasured baseline record for the laptop."""
     if target == "5060-laptop":
@@ -424,7 +431,7 @@ def _separate_file(model: StemSeparator, source: Path, paths: dict[str, Path], *
 
 
 def _validate_baseline(config: dict, run: dict, reference: dict) -> None:
-    reference_config = reference["config"]
+    reference_config = _OPTIMIZATION_DEFAULTS | reference["config"]
     canonical = plan_runs(reference_config["target"])[0]
     canonical["stems"] = list(canonical["stems"])
     if (reference["status"] != "ok" or not canonical["baseline"]
@@ -858,7 +865,7 @@ def measure(config: dict, manifest: Path, out: Path) -> dict:
                     run["actual_backend"][key] = run["profile"][key]
             except (OSError, RuntimeError, ValueError) as error:
                 run["profile"] = {"status": "error", "error": str(error)}
-                if isinstance(error, _NonfiniteOutput):
+                if isinstance(error, _NonfiniteOutput) or _unsupported_sdpa(sdpa, error):
                     raise
         run["nonfinite"] = {"nan": 0, "inf": 0}
         if sdpa != "auto":
@@ -879,10 +886,7 @@ def measure(config: dict, manifest: Path, out: Path) -> dict:
         run["error"] = {"type": type(error).__name__, "message": str(error)}
         if isinstance(error, _NonfiniteOutput):
             run["nonfinite"] = error.counts
-        if config["sdpa"] in _SDPA_BACKENDS and any(
-            text in str(error).lower() for text in
-            ("no available kernel", "no viable backend", "no execution plans support the graph")
-        ):
+        if _unsupported_sdpa(config["sdpa"], error):
             run["status"] = "unsupported"
         if memory is not None and run["memory"] is None:
             run["memory"] = memory.report()

@@ -153,6 +153,24 @@ class MeasurementTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "quality"):
                 _baseline(candidate, run)
 
+    def test_baseline_defaults_do_not_bypass_source_revision_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            canonical, candidate, *_ = plan_runs("4070ti")
+            del canonical["compile_scope"], canonical["sdpa"]
+            run = {"source_commit": "synthetic", "weights": {}}
+            reference = run | {"status": "ok", "config": canonical}
+            candidate = candidate | {"baseline_dir": root}
+            record = root / "run.json"
+            record.write_text(json.dumps(reference), encoding="utf-8")
+            self.assertEqual(_baseline(candidate, run)[0], root)
+            with self.assertRaisesRegex(ValueError, "source revision"):
+                _baseline(candidate, run | {"source_commit": "different"})
+            reference["config"]["sdpa"] = "flash"
+            record.write_text(json.dumps(reference), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "canonical baseline"):
+                _baseline(candidate, run)
+
     def test_remote_quality_experiment_can_use_baseline_for_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

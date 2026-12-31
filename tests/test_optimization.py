@@ -70,46 +70,59 @@ class OptimizationTests(unittest.TestCase):
                 return None
 
         class BiasedAttention(torch.nn.Module):
-            entered = False
+            def __init__(self, fail_on_call):
+                super().__init__()
+                self.fail_on_call = fail_on_call
+                self.calls = 0
 
             def forward(self, mixture, features, passes):
+                return self._estimate(mixture)
+
+            def _estimate(self, mixture):
+                self.calls += 1
+                estimates = mixture[:, None].expand(-1, 3, -1, -1)
+                if self.calls < self.fail_on_call:
+                    return estimates
                 q = mixture[:, None, :, :8]
                 bias = torch.zeros((q.shape[-2], q.shape[-2]))
-                self.entered = True
                 attended = torch.nn.functional.scaled_dot_product_attention(q, q, q, attn_mask=bias)
-                return mixture[:, None].expand(-1, 3, -1, -1) * attended.mean()
+                return estimates * attended.mean()
 
-        separator = BiasedAttention()
-        engine = StemSeparator(
-            NoAttention(1, 1),
-            {("vocals", "drums", "bass"): separator},
-            ("vocals", "drums", "bass", "other"),
-            residual="other",
-        )
-        config = plan_runs("4070ti")[1] | {"sdpa": "cudnn"}
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            save_wav(root / "input.wav", torch.zeros(2, 200), SAMPLE_RATE)
-            manifest = root / "manifest.json"
-            manifest.write_text(json.dumps({"songs": [
-                {"id": "probe", "genre": "synthetic", "source": "input.wav"},
-            ]}), encoding="utf-8")
-            with (
-                patch("benchmarks.run.torch.cuda.is_available", return_value=True),
-                patch("benchmarks.run.torch.cuda.get_device_name", return_value="NVIDIA GeForce RTX 4070 Ti"),
-                patch("benchmarks.run.torch.cuda.get_device_capability", return_value=(8, 9)),
-                patch("benchmarks.run.torch.cuda.synchronize"),
-                patch("benchmarks.run._environment", return_value={}),
-                patch("benchmarks.run._weights", return_value={}),
-                patch("benchmarks.run._DeviceMemory"),
-                patch("benchmarks.run._load_model", return_value=engine),
-            ):
-                report = measure(config | {"device": "cuda:0"}, manifest, root / "out")
-        self.assertTrue(separator.entered)
-        self.assertEqual(report["status"], "unsupported", report["error"])
-        self.assertEqual(report["quality_status"], "unevaluated")
-        self.assertEqual(report["actual_backend"]["sdpa"], "cudnn")
-        self.assertIsNone(report["actual_backend"]["sdpa_operators"])
+        config = plan_runs("4070ti")[1] | {"sdpa": "cudnn", "device": "cuda:0"}
+        for phase, fail_on_call in (("inference", 1), ("profile", 2)):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                separator = BiasedAttention(fail_on_call)
+                engine = StemSeparator(
+                    NoAttention(1, 1),
+                    {("vocals", "drums", "bass"): separator},
+                    ("vocals", "drums", "bass", "other"),
+                    residual="other",
+                )
+                root = Path(directory)
+                save_wav(root / "input.wav", torch.zeros(2, 200), SAMPLE_RATE)
+                manifest = root / "manifest.json"
+                manifest.write_text(json.dumps({"songs": [
+                    {"id": "probe", "genre": "synthetic", "source": "input.wav"},
+                ]}), encoding="utf-8")
+                with (
+                    patch("benchmarks.run.torch.cuda.is_available", return_value=True),
+                    patch("benchmarks.run.torch.cuda.get_device_name", return_value="NVIDIA GeForce RTX 4070 Ti"),
+                    patch("benchmarks.run.torch.cuda.get_device_capability", return_value=(8, 9)),
+                    patch("benchmarks.run.torch.cuda.synchronize"),
+                    patch("benchmarks.run._environment", return_value={}),
+                    patch("benchmarks.run._weights", return_value={}),
+                    patch("benchmarks.run._DeviceMemory"),
+                    patch("benchmarks.run._load_model", return_value=engine),
+                ):
+                    report = measure(config, manifest, root / "out")
+                self.assertEqual(separator.calls, fail_on_call)
+                self.assertEqual(report["status"], "unsupported", report["error"])
+                self.assertEqual(report["quality_status"], "unevaluated")
+                self.assertEqual(report["actual_backend"]["sdpa"], "cudnn")
+                self.assertIsNone(report["actual_backend"]["sdpa_operators"])
+                if phase == "profile":
+                    self.assertEqual(report["profile"]["status"], "error")
+                    self.assertEqual(report["profile"]["error"], report["error"]["message"])
 
 
 if __name__ == "__main__":
