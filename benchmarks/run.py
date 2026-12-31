@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import torch
 
+from benchmarks.listening import listening_status
 from benchmarks.metrics import CSDR_VERSION, STEMS, compare, csdr, rms_dbfs, summarize_csdr
 from stem_fission import encoder
 from stem_fission.audio import load_audio, save_wav
@@ -120,6 +121,24 @@ def timing_summary(audio_seconds: float, e2e_seconds: list[float], baseline_seco
         "realtime_factor": audio_seconds / seconds,
         "speedup": None if baseline_seconds is None else baseline_seconds / seconds,
     }
+
+
+def assess_candidate(
+    run: dict, expected: list[str], reviews: dict, *, criteria_failed: list[str], evidence_missing: list[str],
+) -> dict:
+    """Combine a completed run's performance gates and normalized human reviews."""
+    if run.get("status") != "ok":
+        listening = status = "unevaluated"
+    else:
+        listening = listening_status(expected, reviews)
+        if listening == "rejected" or criteria_failed:
+            status = "rejected"
+        elif listening == "confirmed" and not evidence_missing:
+            status = "approved"
+        else:
+            status = "pending"
+    return {"status": status, "listening_status": listening,
+            "criteria_failed": criteria_failed, "evidence_missing": evidence_missing}
 
 
 def _read_json(path: Path) -> dict:
