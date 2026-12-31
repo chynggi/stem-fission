@@ -1,7 +1,14 @@
+import json
+import tempfile
 import unittest
-from unittest.mock import Mock
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from benchmarks.run import baseline_report, load_for_run, plan_runs, validate_run
+import torch
+
+from benchmarks.run import baseline_report, load_for_run, measure, plan_runs, timing_summary, validate_run
+from stem_fission.audio import load_audio, save_wav
 
 
 class RunPlanTests(unittest.TestCase):
@@ -77,3 +84,78 @@ class RunPlanTests(unittest.TestCase):
             validate_run("4070ti", "int8", False)
         with self.assertRaises(ValueError):
             validate_run("a6000", "int8", True)
+
+
+class MeasurementTests(unittest.TestCase):
+    def test_timing(self):
+        summary = timing_summary(180, [60, 30, 45], baseline_seconds=90)
+        self.assertEqual(summary["median_seconds"], 45)
+        self.assertEqual(summary["rtf"], 0.25)
+        self.assertEqual(summary["realtime_factor"], 4)
+        self.assertEqual(summary["speedup"], 2)
+        self.assertIsNone(timing_summary(180, [60, 30, 45])["speedup"])
+
+    def test_forbidden_laptop_run_records_skip_before_opening_manifest(self):
+        config = plan_runs("5060-laptop")[0] | {"quant": "none"}
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            run = measure(config, out / "missing.json", out)
+            self.assertEqual(run["status"], "error")
+            self.assertEqual(run["baseline"], baseline_report("5060-laptop"))
+            self.assertEqual(run["quality_status"], "unevaluated")
+            self.assertIn("requires MXFP8 or FP8", run["error"]["message"])
+            self.assertEqual(json.loads((out / "run.json").read_text(encoding="utf-8")), run)
+
+    def test_remote_baseline_requires_canonical_configuration(self):
+        config = plan_runs("4070ti")[0] | {"chunk_batch_size": 2}
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            run = measure(config, out / "missing.json", out)
+        self.assertEqual(run["status"], "error")
+        self.assertIn("canonical baseline", run["error"]["message"])
+
+    def test_measure_writes_timed_and_boundary_outputs_using_wave_io(self):
+        config = plan_runs("4070ti")[0]
+        model = SimpleNamespace(
+            device=torch.device("cpu"), encoder=torch.nn.Linear(1, 1, dtype=torch.bfloat16),
+            overlap=4, passes=3,
+        )
+        model.separate = Mock(side_effect=lambda audio, _: {stem: audio / 4 for stem in config["stems"]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timed = torch.full((2, 3620), 0.5)
+            boundary = torch.full((2, 20), 0.25)
+            save_wav(root / "timed.wav", timed, 20)
+            save_wav(root / "boundary.wav", boundary, 20)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"songs": [
+                {"id": "timed", "genre": "synthetic", "source": "timed.wav", "timing": [20, 3620]},
+                {"id": "boundary", "genre": "synthetic", "source": "boundary.wav",
+                 "regions": {"silence": [[0, 10]]}},
+            ]}), encoding="utf-8")
+            out = root / "out"
+            with (
+                patch("benchmarks.run.torch.cuda.is_available", return_value=True),
+                patch("benchmarks.run.torch.cuda.current_device", return_value=0),
+                patch("benchmarks.run.torch.cuda.get_device_name", return_value="NVIDIA GeForce RTX 4070 Ti"),
+                patch("benchmarks.run.torch.cuda.get_device_capability", return_value=(8, 9)),
+                patch("benchmarks.run.torch.cuda.synchronize"),
+                patch("benchmarks.run._environment", return_value={"gpu": {"uuid": None}}),
+                patch("benchmarks.run._weights", return_value={}),
+                patch("benchmarks.run._DeviceMemory") as device_memory,
+                patch("benchmarks.run._load_model", return_value=model),
+            ):
+                device_memory.return_value.report.return_value = {"peak_reserved_bytes": 100}
+                report = measure(config, manifest, out)
+            self.assertEqual(report["status"], "ok", report["error"])
+            self.assertEqual(report["quality_status"], "numerical_only")
+            timed_report, boundary_report = report["songs"]
+            self.assertEqual(timed_report["timing"]["audio_seconds"], 180)
+            self.assertEqual(len(timed_report["repeats"]), 3)
+            self.assertEqual([args[0].shape[-1] for args, _ in model.separate.call_args_list],
+                             [3600, 3600, 3600, 3600, 3620, 20])
+            self.assertIsNone(boundary_report["timing"])
+            other, rate = load_audio(out / timed_report["outputs"]["other"]["path"])
+            self.assertEqual(rate, 20)
+            torch.testing.assert_close(other, timed / 4)
+            self.assertEqual(timed_report["stems"]["other"]["csdr"]["candidate"]["reason"], "missing_ground_truth")
