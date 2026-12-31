@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, is_dataclass
@@ -20,13 +21,15 @@ from typing import TypeVar
 from unittest.mock import patch
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from benchmarks.listening import listening_status
 from benchmarks.metrics import CSDR_VERSION, STEMS, compare, csdr, rms_dbfs, summarize_csdr
 from stem_fission import encoder
 from stem_fission.audio import load_audio, save_wav
 from stem_fission.models import MODELS
-from stem_fission.pipeline import QUALITY, StemSeparator
+from stem_fission.optimization import COMPILE_MODES, COMPILE_SCOPES, configure_compile
+from stem_fission.pipeline import CHUNK_LENGTH, QUALITY, SAMPLE_RATE, StemSeparator
 
 
 _DEVICES = {
@@ -40,6 +43,10 @@ _CANDIDATES = {
     "a6000": (("none", 1), ("none", 2), ("none", 4), ("none", 8), ("int8", 1)),
 }
 _QUALITY_SETTINGS = ("quality", "passes", "overlap")
+_SDPA_BACKENDS = {"flash": SDPBackend.FLASH_ATTENTION, "cudnn": SDPBackend.CUDNN_ATTENTION}
+_SDPA_OPERATORS = {"flash": "aten::_scaled_dot_product_flash_attention",
+                   "cudnn": "aten::_scaled_dot_product_cudnn_attention"}
+_OPTIMIZATION_DEFAULTS = {"compile_scope": "both", "sdpa": "auto"}
 _T = TypeVar("_T")
 
 
@@ -91,12 +98,23 @@ def plan_runs(target: str) -> list[dict]:
                 "passes": 3,
                 "overlap": 4,
                 "compile": "off",
+                **_OPTIMIZATION_DEFAULTS,
                 "chunk_batch_size": batch_size,
                 "quant": quant,
                 "baseline": baseline,
             }
         )
+    if runs[0]["baseline"]:
+        candidate = runs[0] | {"baseline": False}
+        runs.extend(candidate | {"compile": mode, "compile_scope": scope}
+                    for mode in COMPILE_MODES[1:] for scope in COMPILE_SCOPES)
+        runs.extend(candidate | {"sdpa": backend} for backend in _SDPA_BACKENDS)
+        runs.extend(candidate | changes for changes in ({"precision": "fp16"}, {"passes": 2}, {"overlap": 2}))
     return runs
+
+
+def _sdpa_context(backend: str):
+    return nullcontext() if backend == "auto" else sdpa_kernel(_SDPA_BACKENDS[backend])
 
 
 def baseline_report(target: str) -> dict | None:
@@ -217,36 +235,55 @@ def _validate_config(config: dict) -> None:
         values = config | {"stems": tuple(config.get("stems", ()))}
         if any(values.get(key) != value for key, value in canonical.items()):
             raise ValueError("baseline=True requires the canonical baseline configuration")
-    if (config["passes"], config["overlap"]) != QUALITY[config["quality"]]:
-        raise ValueError("passes and overlap must match the selected quality preset")
+    preset_passes, preset_overlap = QUALITY[config["quality"]]
+    if config["passes"] not in (preset_passes, min(2, preset_passes)):
+        raise ValueError("passes must match the selected quality preset or use the two-pass experiment")
+    if config["overlap"] not in (preset_overlap, 2):
+        raise ValueError("overlap must match the selected quality preset or use the overlap-two experiment")
     if tuple(config["stems"]) != STEMS:
         raise ValueError("the benchmark requires all four stems in canonical order")
     if config["precision"] not in {"bf16", "fp16"}:
         raise ValueError("precision must be bf16 or fp16")
-    if (config["quant"], config["compile"], config["chunk_batch_size"]) != ("none", "off", 1):
+    if config["compile"] not in COMPILE_MODES or config["compile_scope"] not in COMPILE_SCOPES:
+        raise ValueError("unsupported compile mode or scope")
+    if config["sdpa"] != "auto" and config["sdpa"] not in _SDPA_BACKENDS:
+        raise ValueError("sdpa must be auto, flash, or cudnn")
+    if type(config["chunk_batch_size"]) is not int or config["chunk_batch_size"] < 1:
+        raise ValueError("chunk_batch_size must be a positive integer")
+    if config["quant"] != "none":
         raise ValueError("this benchmark loader has not enabled the requested optimization")
 
 
 def _load_model(config: dict, device: torch.device, weights_dir: Path) -> StemSeparator:
-    return StemSeparator.from_pretrained(
+    model = StemSeparator.from_pretrained(
         config["model"],
         quality=config["quality"],
         stems=config["stems"],
         device=device,
         dtype=torch.bfloat16 if config["precision"] == "bf16" else torch.float16,
         weights_dir=weights_dir,
+        chunk_batch_size=config["chunk_batch_size"],
     )
+    model.passes = config["passes"]
+    model.overlap = config["overlap"]
+    if config["compile"] != "off":
+        configure_compile(model, config["compile"], config["compile_scope"])
+    return model
 
 
-def _actual_backend(model: StemSeparator) -> dict:
+def _actual_backend(model: StemSeparator, sdpa: str) -> dict:
     return {
         "precision": str(next(model.encoder.parameters()).dtype),
         "passes": model.passes,
         "overlap": model.overlap,
-        "chunk_batch_size": 1,
-        "compile": "off",
+        "chunk_batch_size": model.chunk_batch_size,
+        "compile": model._compile_mode,
+        "compile_scope": model._compile_scope,
         "quant": "none",
+        "sdpa": sdpa,
         "sdpa_operators": None,
+        "sdpa_by_bias": None,
+        "sdpa_device_kernels": None,
     }
 
 
@@ -329,6 +366,30 @@ def _wav_paths(directory: Path) -> dict[str, Path]:
     return {stem: directory / f"{stem}.wav" for stem in STEMS}
 
 
+class _NonfiniteOutput(ValueError):
+    def __init__(self, counts: dict):
+        super().__init__(f"output contains nonfinite samples: {counts}")
+        self.counts = counts
+
+
+def _compiler_snapshot() -> tuple[int, list]:
+    from torch._dynamo.utils import get_compilation_metrics, graph_break_reasons
+
+    return len(graph_break_reasons), get_compilation_metrics()
+
+
+def _compiler_diagnostics(before: tuple[int, list]) -> dict:
+    from torch._dynamo.utils import get_compilation_metrics, graph_break_reasons
+
+    break_count, previous_metrics = before
+    previous_ids = {id(metric) for metric in previous_metrics}
+    metrics = [metric for metric in get_compilation_metrics() if id(metric) not in previous_ids]
+    breaks = Counter(reason.reason for reason in graph_break_reasons[break_count:])
+    recompiles = [{"frame": metric.co_name, "reason": metric.recompile_reason}
+                  for metric in metrics if metric.recompile_reason]
+    return {"compilation_events": len(metrics), "graph_breaks": dict(breaks), "recompiles": recompiles}
+
+
 def _separate_file(model: StemSeparator, source: Path, paths: dict[str, Path], *, profile: bool = False) -> dict:
     device = model.device
     scope = torch.profiler.record_function if profile else lambda _: nullcontext()
@@ -337,6 +398,7 @@ def _separate_file(model: StemSeparator, source: Path, paths: dict[str, Path], *
         if device.type == "cuda":
             torch.cuda.synchronize(device)
 
+    compile_before = _compiler_snapshot() if model._compile_mode != "off" else None
     synchronize()
     start = time.perf_counter()
     with scope("benchmark/load_audio"):
@@ -352,10 +414,13 @@ def _separate_file(model: StemSeparator, source: Path, paths: dict[str, Path], *
             save_wav(path, outputs[stem], rate)
     synchronize()
     end = time.perf_counter()
-    for stem, waveform in outputs.items():
-        if not torch.isfinite(waveform).all().item():
-            raise ValueError(f"{stem} output contains nonfinite samples")
-    return {"e2e_seconds": end - start, "separate_seconds": separation_end - separation_start}
+    invalid = {stem: {"nan": waveform.isnan().sum().item(), "inf": waveform.isinf().sum().item()}
+               for stem, waveform in outputs.items() if not waveform.isfinite().all().item()}
+    if invalid:
+        raise _NonfiniteOutput(invalid)
+    return {"e2e_seconds": end - start, "separate_seconds": separation_end - separation_start,
+            "compile_diagnostics": _compiler_diagnostics(compile_before) if compile_before is not None else None,
+            "nonfinite": {"nan": 0, "inf": 0}}
 
 
 def _validate_baseline(config: dict, run: dict, reference: dict) -> None:
@@ -406,7 +471,8 @@ def _validate_listening_reference(reference: dict, candidate: dict) -> None:
 
     canonical_backend = {"precision": "torch.bfloat16", "passes": 3, "overlap": 4,
                          "chunk_batch_size": 1, "compile": "off", "quant": "none"}
-    backend = reference["actual_backend"]
+    backend = _OPTIMIZATION_DEFAULTS | reference["actual_backend"]
+    canonical_backend |= _OPTIMIZATION_DEFAULTS
     if any(backend.get(key) != value for key, value in canonical_backend.items()):
         raise ValueError("baseline runtime settings differ from the canonical baseline")
     if not candidate["source_commit"] or not candidate["weights"] or candidate["weights"].keys() != reference["weights"].keys():
@@ -437,7 +503,7 @@ def _reference_seconds(run: dict, reference: dict | None, track: dict | None) ->
     if config["target"] == "5060-laptop" or reference is None or track is None:
         return None
     reference_config = reference["config"]
-    if any(config[key] != reference_config[key] for key in ("target", *_QUALITY_SETTINGS)):
+    if any(config[key] != reference_config[key] for key in ("target", "precision", *_QUALITY_SETTINGS)):
         return None
     if not _same_gpu(run["environment"], reference["environment"]):
         return None
@@ -563,9 +629,11 @@ def _track(song: dict, source: Path, waveform: torch.Tensor, rate: int) -> dict:
     }
 
 
-def _profile_excerpt(waveform: torch.Tensor, rate: int, track: dict, out: Path) -> Path:
+def _profile_excerpt(model: StemSeparator, waveform: torch.Tensor, rate: int, track: dict, out: Path) -> Path:
     start = track["timing_range"][0] if track["timing_range"] else 0
-    end = min(start + 8 * rate, waveform.shape[-1])
+    batch_samples = CHUNK_LENGTH + (model.chunk_batch_size - 1) * (CHUNK_LENGTH // model.overlap)
+    input_samples = (batch_samples * rate + SAMPLE_RATE - 1) // SAMPLE_RATE
+    end = min(start + input_samples, waveform.shape[-1])
     track["profile_range"] = [start, end]
     directory = out / "profile"
     directory.mkdir()
@@ -643,6 +711,10 @@ def _profile(model: StemSeparator, source: Path, directory: Path) -> dict:
             if name != "encoder":
                 _mark_separator(stack, separator, name)
         for root in roots.values():
+            # Keep profiler hooks out of compiled cores to preserve the timed graph.
+            if (getattr(root, "_compiled_encode", None) is not None
+                    or getattr(root, "_compiled_transform", None) is not None):
+                continue
             for name, module in root.named_modules():
                 parent, _, leaf = name.rpartition(".")
                 if leaf.startswith("feed_forward"):
@@ -651,8 +723,8 @@ def _profile(model: StemSeparator, source: Path, directory: Path) -> dict:
                       or (parent.rsplit(".", 1)[-1] == "attention" and leaf in {"out", "gate"})):
                     _mark(stack, module, "forward", "attention_projection")
         paths = _wav_paths(directory / "stems")
-        with torch.profiler.profile(activities=activities) as profiler:
-            _separate_file(model, source, paths, profile=True)
+        with torch.profiler.profile(activities=activities, record_shapes=True) as profiler:
+            execution = _separate_file(model, source, paths, profile=True)
     trace = directory / "trace.json"
     profiler.export_chrome_trace(str(trace))
     operators = profiler.key_averages()
@@ -678,18 +750,36 @@ def _profile(model: StemSeparator, source: Path, directory: Path) -> dict:
                     and event.cpu_parent.name == parent]
         stages[stage] = {"calls": len(relevant), "cpu_seconds": sum(event.cpu_time_total for event in relevant) / 1e6}
     sdpa = sorted({event.key for event in operators if event.key.startswith("aten::_scaled_dot_product")})
+    by_bias = {"biased": set(), "unbiased": set(), "unknown": set()}
+    for event in events:
+        if event.name not in sdpa:
+            continue
+        parent = event.cpu_parent
+        while parent is not None and parent.name != "aten::scaled_dot_product_attention":
+            parent = parent.cpu_parent
+        if parent is None or len(parent.input_shapes) <= 3:
+            bias = "unknown"
+        else:
+            bias = "biased" if parent.input_shapes[3] else "unbiased"
+        by_bias[bias].add(event.name)
+    kernel_names = sorted({event.name for event in events if event.device_type.name == "CUDA"
+                           and any(term in event.name.lower() for term in ("attention", "flash", "fmha", "sdpa"))})
     return {
         "status": "ok",
         "trace": trace.relative_to(directory.parent).as_posix(),
         "input": _digest(source),
         "timings": stages,
         "module_inventory": _module_info(roots),
+        "execution": execution,
         "sdpa_operators": sdpa or None,
+        "sdpa_by_bias": {bias: sorted(names) or None for bias, names in by_bias.items()},
+        "sdpa_device_kernels": kernel_names or None,
     }
 
 
 def measure(config: dict, manifest: Path, out: Path) -> dict:
     """Run one configuration in the current benchmark worker process."""
+    config = _OPTIMIZATION_DEFAULTS | config
     manifest, out = manifest.resolve(), out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     record = out / "run.json"
@@ -706,6 +796,10 @@ def measure(config: dict, manifest: Path, out: Path) -> dict:
         "weights": None,
         "baseline": baseline_report(config.get("target")),
         "actual_backend": None,
+        "quality_experiments": [key for key, baseline_value in
+                                (("precision", "bf16"), ("passes", 3), ("overlap", 4))
+                                if config.get(key) != baseline_value],
+        "nonfinite": None,
         "model_load_seconds": None,
         "cold_first_song_seconds": None,
         "memory": None,
@@ -732,13 +826,14 @@ def measure(config: dict, manifest: Path, out: Path) -> dict:
         reference_root, reference = _baseline(config, run)
         memory = _DeviceMemory(device)
         profile_source = None
-        with memory:
+        sdpa = config["sdpa"]
+        with memory, _sdpa_context(sdpa):
             torch.cuda.synchronize(device)
             load_start = time.perf_counter()
             model = load_for_run(config, name, capability, lambda: _load_model(config, device, weights_dir))
             torch.cuda.synchronize(device)
             run["model_load_seconds"] = time.perf_counter() - load_start
-            run["actual_backend"] = _actual_backend(model)
+            run["actual_backend"] = _actual_backend(model, sdpa)
             for song in songs:
                 source = (manifest.parent / song["source"]).resolve()
                 waveform, rate = load_audio(source)
@@ -751,16 +846,27 @@ def measure(config: dict, manifest: Path, out: Path) -> dict:
                               _reference_seconds(run, reference, reference_track))
                 if run["cold_first_song_seconds"] is None:
                     run["cold_first_song_seconds"] = run["model_load_seconds"] + track["first"]["e2e_seconds"]
-                    if config.get("profile"):
-                        profile_source = _profile_excerpt(waveform, rate, track, out)
+                    if sdpa != "auto" or config.get("profile", True):
+                        profile_source = _profile_excerpt(model, waveform, rate, track, out)
                 del waveform
         run["memory"] = memory.report()
         if profile_source is not None:
             try:
-                run["profile"] = _profile(model, profile_source, out / "profile")
-                run["actual_backend"]["sdpa_operators"] = run["profile"]["sdpa_operators"]
+                with _sdpa_context(sdpa):
+                    run["profile"] = _profile(model, profile_source, out / "profile")
+                for key in ("sdpa_operators", "sdpa_by_bias", "sdpa_device_kernels"):
+                    run["actual_backend"][key] = run["profile"][key]
             except (OSError, RuntimeError, ValueError) as error:
                 run["profile"] = {"status": "error", "error": str(error)}
+                if isinstance(error, _NonfiniteOutput):
+                    raise
+        run["nonfinite"] = {"nan": 0, "inf": 0}
+        if sdpa != "auto":
+            by_bias = run["actual_backend"]["sdpa_by_bias"] or {}
+            expected = [_SDPA_OPERATORS[sdpa]]
+            if any(by_bias.get(bias) != expected for bias in ("biased", "unbiased")):
+                run["status"] = "unverified"
+                raise ValueError(f"could not verify {sdpa} SDPA for both biased and unbiased attention")
         for track in run["songs"]:
             truth_paths = {stem: Path(file["path"]) for stem, file in track["truth"].items()}
             full_paths = {stem: out / output["path"] for stem, output in track["outputs"].items()}
@@ -771,6 +877,13 @@ def measure(config: dict, manifest: Path, out: Path) -> dict:
         run["quality_status"] = "numerical_only"
     except Exception as error:
         run["error"] = {"type": type(error).__name__, "message": str(error)}
+        if isinstance(error, _NonfiniteOutput):
+            run["nonfinite"] = error.counts
+        if config["sdpa"] in _SDPA_BACKENDS and any(
+            text in str(error).lower() for text in
+            ("no available kernel", "no viable backend", "no execution plans support the graph")
+        ):
+            run["status"] = "unsupported"
         if memory is not None and run["memory"] is None:
             run["memory"] = memory.report()
     payload = json.dumps(run, ensure_ascii=False, indent=2, allow_nan=False, default=str)

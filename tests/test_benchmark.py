@@ -74,7 +74,14 @@ class RunPlanTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(baselines[0]["chunk_batch_size"], 1)
-                self.assertEqual([run["chunk_batch_size"] for run in runs if run["quant"] == "none"], batches)
+                self.assertEqual([run["chunk_batch_size"] for run in runs if run["quant"] == "none"
+                                  and run["compile"] == "off" and run["sdpa"] == "auto"
+                                  and (run["precision"], run["passes"], run["overlap"]) == ("bf16", 3, 4)], batches)
+                self.assertEqual(
+                    [(run["compile"], run["compile_scope"]) for run in runs if run["compile"] != "off"],
+                    [(mode, scope) for mode in ("default", "max-autotune") for scope in ("encoder", "separator", "both")],
+                )
+                self.assertEqual([run["sdpa"] for run in runs if run["sdpa"] != "auto"], ["flash", "cudnn"])
                 self.assertEqual({run["quant"] for run in runs}, {"none", quant})
 
     def test_local_baseline_report_preserves_unmeasured_values(self):
@@ -113,12 +120,13 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(json.loads((out / "run.json").read_text(encoding="utf-8")), run)
 
     def test_remote_baseline_requires_canonical_configuration(self):
-        config = plan_runs("4070ti")[0] | {"chunk_batch_size": 2}
-        with tempfile.TemporaryDirectory() as directory:
-            out = Path(directory)
-            run = measure(config, out / "missing.json", out)
-        self.assertEqual(run["status"], "error")
-        self.assertIn("canonical baseline", run["error"]["message"])
+        for override in ({"chunk_batch_size": 2}, {"compile": "default"}, {"compile_scope": "encoder"}, {"sdpa": "flash"}):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as directory:
+                config = plan_runs("4070ti")[0] | override
+                out = Path(directory)
+                run = measure(config, out / "missing.json", out)
+                self.assertEqual(run["status"], "error")
+                self.assertIn("canonical baseline", run["error"]["message"])
 
     def test_laptop_baseline_requires_4070_ti_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -163,7 +171,7 @@ class MeasurementTests(unittest.TestCase):
         track = {"timing": {"median_seconds": 90}}
         candidate = {"config": candidate_config, "environment": environment}
         self.assertEqual(_reference_seconds(candidate, reference, track), 90)
-        for key, value in (("quality", "high"), ("passes", 2), ("overlap", 2)):
+        for key, value in (("quality", "high"), ("passes", 2), ("overlap", 2), ("precision", "fp16")):
             with self.subTest(key=key):
                 experiment = candidate | {"config": candidate_config | {key: value}}
                 self.assertIsNone(_reference_seconds(experiment, reference, track))
@@ -207,17 +215,20 @@ class MeasurementTests(unittest.TestCase):
             root = Path(directory)
             source = root / "source.wav"
             save_wav(source, torch.zeros(2, 200), 44100)
-            stages = _profile(model, source, root / "profile")["timings"]
+            report = _profile(model, source, root / "profile")
+        stages = report["timings"]
         self.assertNotIn("attention", stages)
         self.assertEqual(stages["sdpa"]["calls"], 4)
         self.assertEqual(stages["attention_projection"]["calls"], 8)
         self.assertEqual(stages["ffn"]["calls"], 12)
+        self.assertTrue(report["sdpa_by_bias"]["biased"])
+        self.assertTrue(report["sdpa_by_bias"]["unbiased"])
 
     def test_measure_writes_timed_and_boundary_outputs_using_wave_io(self):
-        config = plan_runs("4070ti")[0]
+        config = plan_runs("4070ti")[0] | {"profile": False}
         model = SimpleNamespace(
             device=torch.device("cpu"), encoder=torch.nn.Linear(1, 1, dtype=torch.bfloat16),
-            overlap=4, passes=3,
+            overlap=4, passes=3, chunk_batch_size=1, _compile_mode="off", _compile_scope="both",
         )
         model.separate = Mock(side_effect=lambda audio, _: {stem: audio / 4 for stem in config["stems"]})
         with tempfile.TemporaryDirectory() as directory:

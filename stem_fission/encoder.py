@@ -86,8 +86,9 @@ class AudioEncoder(nn.Module):
         self.patch_norm = nn.LayerNorm(config.dim)
         self.blocks = nn.ModuleList(EncoderBlock(config.dim, config.heads) for _ in range(config.depth))
         self.norm = nn.LayerNorm(config.dim)
+        self._compiled_encode = None
 
-    def forward(self, audio: Tensor) -> Tensor:
+    def forward(self, audio: Tensor, *, compiled: bool = False) -> Tensor:
         """Encodes ``audio`` [batch, channels, samples] at the separator's sample rate.
 
         Returns layer-normalized features [batch, frames, layers, FEATURE_DIM] for the
@@ -96,7 +97,8 @@ class AudioEncoder(nn.Module):
         frames = math.ceil(audio.shape[-1] / separator.HOP_LENGTH)
         mono = resample(self._downmix(audio), separator.SAMPLE_RATE, SAMPLE_RATE)
         mono = F.pad(mono, (0, max(0, STEP_LENGTH - mono.shape[-1])))  # at least one step
-        features = self._encode(log_mel_spectrogram(mono).to(self.norm.weight.dtype))
+        encode = self._compiled_encode if compiled else self._encode
+        features = encode(log_mel_spectrogram(mono).to(self.norm.weight.dtype))
         return F.layer_norm(self._interpolate(features, frames), (FEATURE_DIM,))
 
     def _downmix(self, audio: Tensor) -> Tensor:

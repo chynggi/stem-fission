@@ -17,6 +17,7 @@ from torch import Tensor
 
 from stem_fission.encoder import AudioEncoder
 from stem_fission.models import MODELS, load_pretrained
+from stem_fission.optimization import configure_compile
 from stem_fission.separator import CHANNELS, SAMPLE_RATE, Separator
 
 CHUNK_LENGTH = 8 * SAMPLE_RATE
@@ -59,6 +60,8 @@ class StemSeparator:
         self.passes = passes
         self.overlap = overlap
         self.chunk_batch_size = chunk_batch_size
+        self._compile_mode = "off"
+        self._compile_scope = "both"
 
     @classmethod
     def from_pretrained(
@@ -71,6 +74,7 @@ class StemSeparator:
         dtype: torch.dtype | None = None,
         weights_dir: str | Path | None = None,
         chunk_batch_size: int = 1,
+        compile: bool = False,
     ) -> "StemSeparator":
         """Loads a released model, downloading its weights on first use.
 
@@ -84,6 +88,7 @@ class StemSeparator:
             weights_dir: Directory that holds the weights or that they are downloaded to,
                 by default PyTorch's hub directory.
             chunk_batch_size: Number of full-length chunks to separate at once. Defaults to 1.
+            compile: Compile the neural cores for complete batches. Defaults to False.
         """
         if chunk_batch_size < 1:
             raise ValueError("chunk_batch_size must be at least 1")
@@ -104,7 +109,7 @@ class StemSeparator:
             for names, weights in spec.separator_weights.items()
             if spec.residual in stems or not set(names).isdisjoint(stems)
         }
-        return cls(
+        engine = cls(
             encoder,
             separators,
             stems,
@@ -114,6 +119,9 @@ class StemSeparator:
             overlap=overlap,
             chunk_batch_size=chunk_batch_size,
         )
+        if compile:
+            configure_compile(engine, "default", "both")
+        return engine
 
     @property
     def device(self) -> torch.device:
@@ -172,7 +180,7 @@ class StemSeparator:
         weight = torch.zeros(mixture.shape[-1])
         batch_size = self.chunk_batch_size
         batched_count = 0
-        if batch_size > 1:
+        if batch_size > 1 or self._compile_mode != "off":
             full_count = bisect_right(starts, mixture.shape[-1] - CHUNK_LENGTH)
             batched_count = full_count - full_count % batch_size
         if progress is not None:
@@ -220,6 +228,10 @@ class StemSeparator:
 
     def _separate_batch(self, chunks: Tensor) -> Tensor:
         """Separates full-length chunks [batch, channels, samples] into [batch, stems, channels, samples]."""
-        features = self.encoder(chunks)
-        estimates = [separator(chunks, features, self.passes) for separator in self.separators.values()]
+        compiled = self._compile_mode != "off"
+        encoder_options = {"compiled": True} if compiled and self._compile_scope != "separator" else {}
+        separator_options = {"compiled": True} if compiled and self._compile_scope != "encoder" else {}
+        features = self.encoder(chunks, **encoder_options)
+        estimates = [separator(chunks, features, self.passes, **separator_options)
+                     for separator in self.separators.values()]
         return torch.cat(estimates, dim=1)

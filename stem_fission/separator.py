@@ -273,8 +273,9 @@ class Separator(nn.Module):
         levels = int(math.log2(max(config.strides)))
         self.downsample = nn.ModuleList(Downsample(config.dim) for _ in range(levels))
         self.upsample = nn.ModuleList(Upsample(config.dim) for _ in range(levels))
+        self._compiled_transform = None
 
-    def forward(self, mixture: Tensor, features: Tensor, passes: int = 1) -> Tensor:
+    def forward(self, mixture: Tensor, features: Tensor, passes: int = 1, *, compiled: bool = False) -> Tensor:
         """Separates ``mixture`` [batch, channels, samples] into [batch, stems, channels, samples].
 
         ``features`` [batch, frames, layers, feature_dim] may end before the mixture does.
@@ -284,16 +285,18 @@ class Separator(nn.Module):
         residuals = [adapter(features[:, ::stride]) for adapter, stride in zip(self.adapters, strides)]
         mixture = mixture.unsqueeze(1)
         if self.pass_embedding is None:
-            return self._estimate(mixture, residuals)
+            return self._estimate(mixture, residuals, compiled=compiled)
 
         estimates = (mixture / self.outputs).expand(-1, self.outputs, -1, -1)
         for step in range(passes):
             embedding = self.pass_embedding[min(step, len(self.pass_embedding) - 1)]
-            estimates = self._estimate(estimates, residuals, embedding)
+            estimates = self._estimate(estimates, residuals, embedding, compiled=compiled)
             estimates = estimates + (mixture - estimates.sum(1, keepdim=True)) / self.outputs
         return estimates[:, : self.config.stems]
 
-    def _estimate(self, sources: Tensor, residuals: list[Tensor], embedding: Tensor | None = None) -> Tensor:
+    def _estimate(
+        self, sources: Tensor, residuals: list[Tensor], embedding: Tensor | None = None, *, compiled: bool = False,
+    ) -> Tensor:
         """Masks ``sources`` [batch, inputs, channels, samples] into [batch, outputs, channels, samples]."""
         batch, inputs, channels, samples = sources.shape
         window = torch.hann_window(N_FFT, device=sources.device)
@@ -301,7 +304,8 @@ class Separator(nn.Module):
         spectrum = spectrum.transpose(1, 2).unflatten(0, (batch, inputs, channels))
 
         x = torch.view_as_real(spectrum).movedim(-1, 3).flatten(1, 3)
-        masks = self._transform(x.to(residuals[0].dtype), residuals, embedding).float()
+        transform = self._compiled_transform if compiled else self._transform
+        masks = transform(x.to(residuals[0].dtype), residuals, embedding).float()
         real, imaginary = masks.unflatten(1, (2, self.outputs, inputs, channels)).unbind(1)
         spectrum = (torch.complex(real, imaginary) * spectrum.unsqueeze(1)).sum(2)
 
