@@ -8,7 +8,8 @@ from unittest.mock import Mock, patch
 import torch
 
 from benchmarks.run import (
-    _baseline, _profile, baseline_report, load_for_run, measure, plan_runs, timing_summary, validate_run,
+    _baseline, _profile, _reference_seconds, baseline_report,
+    load_for_run, measure, plan_runs, timing_summary, validate_run,
 )
 from stem_fission.audio import load_audio, save_wav
 from stem_fission.encoder import AudioEncoder, EncoderConfig
@@ -134,15 +135,38 @@ class MeasurementTests(unittest.TestCase):
                     _, baseline = _baseline(candidate, run)
                     self.assertEqual(baseline["config"]["target"], "4070ti")
 
-    def test_baseline_declines_quality_mismatch(self):
+    def test_laptop_baseline_declines_quality_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            candidate = plan_runs("5060-laptop")[0] | {"quality": "high", "overlap": 2, "baseline_dir": root}
+            run = {"source_commit": "synthetic", "weights": {}}
+            record = run | {"status": "ok", "config": plan_runs("4070ti")[0]}
+            (root / "run.json").write_text(json.dumps(record), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "quality"):
+                _baseline(candidate, run)
+
+    def test_remote_quality_experiment_can_use_baseline_for_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             candidate = plan_runs("4070ti")[1] | {"quality": "high", "overlap": 2, "baseline_dir": root}
             run = {"source_commit": "synthetic", "weights": {}}
             record = run | {"status": "ok", "config": plan_runs("4070ti")[0]}
             (root / "run.json").write_text(json.dumps(record), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "quality"):
-                _baseline(candidate, run)
+            reference_root, reference = _baseline(candidate, run)
+            self.assertEqual(reference_root, root)
+            self.assertEqual(reference["config"]["quality"], "highest")
+
+    def test_remote_speedup_requires_matching_quality_settings(self):
+        baseline_config, candidate_config, *_ = plan_runs("4070ti")
+        environment = {"gpu": {"uuid": "synthetic"}}
+        reference = {"config": baseline_config, "environment": environment}
+        track = {"timing": {"median_seconds": 90}}
+        candidate = {"config": candidate_config, "environment": environment}
+        self.assertEqual(_reference_seconds(candidate, reference, track), 90)
+        for key, value in (("quality", "high"), ("passes", 2), ("overlap", 2)):
+            with self.subTest(key=key):
+                experiment = candidate | {"config": candidate_config | {key: value}}
+                self.assertIsNone(_reference_seconds(experiment, reference, track))
 
     def test_profile_directory_is_reserved_before_model_loading(self):
         with tempfile.TemporaryDirectory() as directory:

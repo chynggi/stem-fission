@@ -38,6 +38,7 @@ _CANDIDATES = {
     "5060-laptop": (("mxfp8", 1), ("mxfp8", 2), ("fp8", 1), ("fp8", 2)),
     "a6000": (("none", 1), ("none", 2), ("none", 4), ("none", 8), ("int8", 1)),
 }
+_QUALITY_SETTINGS = ("quality", "passes", "overlap")
 _T = TypeVar("_T")
 
 
@@ -349,10 +350,12 @@ def _baseline(config: dict, run: dict) -> tuple[Path | None, dict | None]:
     if (reference["status"] != "ok" or not canonical["baseline"]
             or any(reference_config.get(key) != value for key, value in canonical.items())):
         raise ValueError("baseline_dir must point to a successful canonical baseline run")
-    if config["target"] == "5060-laptop" and reference_config["target"] != "4070ti":
+    laptop = config["target"] == "5060-laptop"
+    if laptop and reference_config["target"] != "4070ti":
         raise ValueError("the 5060-laptop requires the 4070ti baseline output")
     candidate = config | {"stems": list(config["stems"])}
-    for key in ("model", "quality", "stems", "passes", "overlap"):
+    settings = ("model", "stems", *_QUALITY_SETTINGS) if laptop else ("model", "stems")
+    for key in settings:
         if reference_config[key] != candidate[key]:
             raise ValueError(f"baseline {key} differs from the candidate")
     if reference["source_commit"] != run["source_commit"]:
@@ -377,9 +380,11 @@ def _matching_track(reference: dict | None, track: dict) -> dict | None:
 
 
 def _reference_seconds(run: dict, reference: dict | None, track: dict | None) -> float | None:
-    if run["config"]["target"] == "5060-laptop" or reference is None or track is None:
+    config = run["config"]
+    if config["target"] == "5060-laptop" or reference is None or track is None:
         return None
-    if run["config"]["target"] != reference["config"]["target"]:
+    reference_config = reference["config"]
+    if any(config[key] != reference_config[key] for key in ("target", *_QUALITY_SETTINGS)):
         return None
     gpu, reference_gpu = run["environment"]["gpu"], reference["environment"]["gpu"]
     if gpu["uuid"] and reference_gpu["uuid"]:
