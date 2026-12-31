@@ -358,11 +358,7 @@ def _separate_file(model: StemSeparator, source: Path, paths: dict[str, Path], *
     return {"e2e_seconds": end - start, "separate_seconds": separation_end - separation_start}
 
 
-def _baseline(config: dict, run: dict) -> tuple[Path | None, dict | None]:
-    if not config.get("baseline_dir"):
-        return None, None
-    root = Path(config["baseline_dir"]).resolve()
-    reference = _read_json(root / "run.json")
+def _validate_baseline(config: dict, run: dict, reference: dict) -> None:
     reference_config = reference["config"]
     canonical = plan_runs(reference_config["target"])[0]
     canonical["stems"] = list(canonical["stems"])
@@ -382,7 +378,45 @@ def _baseline(config: dict, run: dict) -> tuple[Path | None, dict | None]:
     for name, weight in run["weights"].items():
         if reference["weights"].get(name, {}).get("sha256") != weight["sha256"]:
             raise ValueError(f"baseline checkpoint differs: {name}")
+
+
+def _baseline(config: dict, run: dict) -> tuple[Path | None, dict | None]:
+    if not config.get("baseline_dir"):
+        return None, None
+    root = Path(config["baseline_dir"]).resolve()
+    reference = _read_json(root / "run.json")
+    _validate_baseline(config, run, reference)
     return root, reference
+
+
+def _same_gpu(environment: dict, reference_environment: dict) -> bool:
+    gpu, reference_gpu = environment["gpu"], reference_environment["gpu"]
+    if gpu["uuid"] and reference_gpu["uuid"]:
+        return gpu["uuid"] == reference_gpu["uuid"]
+    return (environment["host"], gpu["device"]) == (reference_environment["host"], reference_gpu["device"])
+
+
+def _validate_listening_reference(reference: dict, candidate: dict) -> None:
+    config = candidate["config"]
+    if config.get("baseline") is not False:
+        raise ValueError("blind listening requires a non-baseline candidate run")
+    target = config["target"]
+    validate_run(target, config["quant"], config["baseline"])
+    _validate_baseline(config, candidate, reference)
+
+    canonical_backend = {"precision": "torch.bfloat16", "passes": 3, "overlap": 4,
+                         "chunk_batch_size": 1, "compile": "off", "quant": "none"}
+    backend = reference["actual_backend"]
+    if any(backend.get(key) != value for key, value in canonical_backend.items()):
+        raise ValueError("baseline runtime settings differ from the canonical baseline")
+    if not candidate["source_commit"] or not candidate["weights"] or candidate["weights"].keys() != reference["weights"].keys():
+        raise ValueError("listening comparisons require the common source revision and checkpoint hashes")
+    for run in (reference, candidate):
+        gpu = run["environment"]["gpu"]
+        validate_device(run["config"]["target"], gpu["name"], tuple(gpu["capability"]))
+    if target != "5060-laptop" and (reference["config"]["target"] != target
+            or not _same_gpu(candidate["environment"], reference["environment"])):
+        raise ValueError("the listening reference must be a canonical baseline on the same GPU as the candidate")
 
 
 def _matching_track(reference: dict | None, track: dict) -> dict | None:
@@ -405,11 +439,7 @@ def _reference_seconds(run: dict, reference: dict | None, track: dict | None) ->
     reference_config = reference["config"]
     if any(config[key] != reference_config[key] for key in ("target", *_QUALITY_SETTINGS)):
         return None
-    gpu, reference_gpu = run["environment"]["gpu"], reference["environment"]["gpu"]
-    if gpu["uuid"] and reference_gpu["uuid"]:
-        if gpu["uuid"] != reference_gpu["uuid"]:
-            return None
-    elif (run["environment"]["host"], gpu["device"]) != (reference["environment"]["host"], reference_gpu["device"]):
+    if not _same_gpu(run["environment"], reference["environment"]):
         return None
     return track["timing"]["median_seconds"] if track["timing"] else None
 

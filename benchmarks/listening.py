@@ -43,18 +43,23 @@ def _run_context(run: dict) -> dict:
         "backend": run["actual_backend"],
         "host": environment["host"],
         "gpu": {field: gpu.get(field) for field in ("name", "device", "capability", "uuid", "driver")},
+        "torch_cuda": environment["torch_cuda"],
+        "packages": environment["packages"],
         "revision": run["source_commit"],
         "weights": {name: entry["sha256"] for name, entry in run["weights"].items()},
     }
 
 
 def _comparisons(reference: Path, candidate: Path, manifest: Path):
-    from benchmarks.run import _range, _songs
+    from benchmarks.run import _range, _songs, _validate_listening_reference
 
     roots = (reference.resolve(), candidate.resolve())
+    if roots[0] == roots[1]:
+        raise ValueError("listening comparisons require distinct reference and candidate runs")
     runs = [_read_mapping(root / "run.json") for root in roots]
     if any(run["status"] != "ok" for run in runs):
         raise ValueError("listening comparisons require two successful benchmark runs")
+    _validate_listening_reference(*runs)
     if runs[1]["manifest"]["sha256"] != _file_hash(manifest):
         raise ValueError("the candidate run's manifest has changed")
 
@@ -74,6 +79,7 @@ def _comparisons(reference: Path, candidate: Path, manifest: Path):
         audio_format = {field: reference_track[field] for field in format_keys}
         source_hash = reference_track["source"]["sha256"]
         if (source_hash != candidate_track["source"]["sha256"]
+                or reference_track["timing_range"] != candidate_track["timing_range"]
                 or audio_format != {field: candidate_track[field] for field in format_keys}):
             raise ValueError(f"{name}: reference and candidate tracks are not aligned")
 
@@ -99,15 +105,15 @@ def _comparisons(reference: Path, candidate: Path, manifest: Path):
                 hashes[role] = digest
                 paths.append(path)
             for start, end in ranges:
-                comparison = {"protocol": 1, "runs": context, "song": name, "source_sha256": source_hash,
+                comparison = {"protocol": 2, "runs": context, "song": name, "source_sha256": source_hash,
                               "range": [start, end], "stem": stem, "input_sha256": hashes, **audio_format}
                 yield comparison, paths
 
 
-def _pair_id(comparison: dict, a_is: str) -> str:
+def _pair_id(comparison: dict, a_is: str, audio_sha256: dict[str, str]) -> str:
     if a_is not in {"reference", "candidate"}:
         raise ValueError("invalid A/B order in listening key")
-    return _identity({"comparison": comparison, "a_is": a_is})
+    return _identity({"comparison": comparison, "a_is": a_is, "audio_sha256": audio_sha256})
 
 
 def _pair_hashes(directory: Path) -> dict[str, str]:
@@ -119,7 +125,7 @@ def _key_index(key: dict) -> dict:
     for pair_id, pair in key.items():
         comparison = pair["comparison"]
         content_id = _identity(comparison)
-        if pair_id != _pair_id(comparison, pair["a_is"]) or content_id in pairs:
+        if pair_id != _pair_id(comparison, pair["a_is"], pair["audio_sha256"]) or content_id in pairs:
             raise ValueError("invalid comparison ID in listening key")
         pairs[content_id] = (pair_id, pair)
     return pairs
@@ -159,13 +165,20 @@ def prepare_pairs(reference: Path, candidate: Path, manifest: Path, out: Path) -
             peak = max(peaks)
             gain = 0.95 / peak if peak > 0.95 else 1.0
             a_is = random.choice(("reference", "candidate"))
-            pair_id = _pair_id(comparison, a_is)
-            directory = packet / pair_id
-            directory.mkdir(exist_ok=True)
             ordered = clips if a_is == "reference" else reversed(clips)
-            for side, clip in zip(("A", "B"), ordered):
-                save_wav(directory / f"{side}.wav", clip * gain, sample_rate)
-            pair = {"comparison": comparison, "a_is": a_is, "gain": gain, "audio_sha256": _pair_hashes(directory)}
+            with TemporaryDirectory(dir=out) as directory:
+                staged = Path(directory) / "pair"
+                staged.mkdir()
+                for side, clip in zip(("A", "B"), ordered):
+                    save_wav(staged / f"{side}.wav", clip * gain, sample_rate)
+                hashes = _pair_hashes(staged)
+                pair_id = _pair_id(comparison, a_is, hashes)
+                destination = packet / pair_id
+                if not destination.exists():
+                    staged.rename(destination)
+                elif _pair_hashes(destination) != hashes:
+                    raise ValueError(f"exported listener audio has changed for {pair_id}")
+            pair = {"comparison": comparison, "a_is": a_is, "gain": gain, "audio_sha256": hashes}
         current[pair_id] = pair
 
     (packet / "instructions.txt").write_text(

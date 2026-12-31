@@ -8,7 +8,7 @@ from unittest.mock import patch
 import torch
 
 from benchmarks.listening import listening_status, prepare_pairs, read_reviews
-from benchmarks.run import assess_candidate
+from benchmarks.run import assess_candidate, plan_runs
 from stem_fission.audio import load_audio, save_wav
 
 
@@ -86,16 +86,22 @@ class BlindPairTests(unittest.TestCase):
                 path = run / f"{stem}.wav"
                 save_wav(path, torch.tensor([samples]), 8000)
                 outputs[stem] = {"path": path.name, "sha256": _sha256(path)}
+            config = plan_runs("4070ti")[batch - 1]
             _write_json(run / "run.json", {
                 "status": "ok",
                 "manifest": {"sha256": _sha256(self.manifest)},
                 "source_commit": "test-revision",
-                "config": {"target": "4070ti", "chunk_batch_size": batch},
-                "environment": {"host": "synthetic", "gpu": {"name": "Synthetic GPU"}},
-                "actual_backend": {"chunk_batch_size": batch},
-                "weights": {},
+                "config": config,
+                "environment": {
+                    "host": "synthetic", "gpu": {"name": "NVIDIA GeForce RTX 4070 Ti", "device": "cuda:0",
+                                                  "capability": [8, 9], "uuid": "GPU-test"},
+                    "torch_cuda": "12.8", "packages": {"torch": "2.11.0", "torchaudio": "2.11.0"},
+                },
+                "actual_backend": {"precision": "torch.bfloat16", "passes": 3, "overlap": 4,
+                                   "chunk_batch_size": batch, "compile": "off", "quant": "none"},
+                "weights": {"encoder.pt": {"sha256": "test-weight-hash"}},
                 "songs": [{"id": "track", "source": {"sha256": "source-a"}, "samples": 5,
-                           "sample_rate": 8000, "channels": 1, "outputs": outputs}],
+                           "sample_rate": 8000, "channels": 1, "timing_range": None, "outputs": outputs}],
             })
 
     def _record_output_change(self, stem, samples, rate=8000):
@@ -189,6 +195,78 @@ class BlindPairTests(unittest.TestCase):
         _write_json(record, run)
         with self.assertRaisesRegex(ValueError, "current run outputs"):
             read_reviews(self.reference, self.candidate, self.manifest, self.out, submitted)
+
+    def test_comparison_requires_real_reference_and_candidate_roles(self):
+        ids = prepare_pairs(self.reference, self.candidate, self.manifest, self.out)
+        submitted = self.root / "reviews.json"
+        _write_json(submitted, {pair_id: _review("same") for pair_id in ids})
+        for reference, candidate in ((self.candidate, self.candidate), (self.reference, self.reference),
+                                     (self.candidate, self.reference)):
+            with self.subTest(reference=reference, candidate=candidate):
+                with self.assertRaises(ValueError):
+                    prepare_pairs(reference, candidate, self.manifest, self.out)
+                with self.assertRaises(ValueError):
+                    read_reviews(reference, candidate, self.manifest, self.out, submitted)
+        path = self.reference / "run.json"
+        reference = json.loads(path.read_text(encoding="utf-8"))
+        for field, value in (("config", reference["config"] | {"compile": "whole"}),
+                             ("actual_backend", reference["actual_backend"] | {"chunk_batch_size": 2}),
+                             ("source_commit", "different-revision"),
+                             ("weights", {"encoder.pt": {"sha256": "another-hash"}})):
+            with self.subTest(field=field):
+                _write_json(path, reference | {field: value})
+                with self.assertRaises(ValueError):
+                    prepare_pairs(self.reference, self.candidate, self.manifest, self.out)
+                with self.assertRaises(ValueError):
+                    read_reviews(self.reference, self.candidate, self.manifest, self.out, submitted)
+
+    def test_requires_same_device_reference_except_for_laptop(self):
+        path = self.candidate / "run.json"
+        candidate = json.loads(path.read_text(encoding="utf-8"))
+        environment = candidate["environment"]
+        gpu = environment["gpu"] | {"uuid": "GPU-different"}
+        _write_json(path, candidate | {"environment": environment | {"gpu": gpu}})
+        with self.assertRaisesRegex(ValueError, "same GPU"):
+            prepare_pairs(self.reference, self.candidate, self.manifest, self.out)
+
+        gpu |= {"name": "NVIDIA GeForce RTX 5060 Laptop GPU", "capability": [12, 0]}
+        _write_json(path, candidate | {"config": plan_runs("5060-laptop")[0],
+                                       "environment": environment | {"gpu": gpu}})
+        self.assertEqual(len(prepare_pairs(self.reference, self.candidate, self.manifest, self.out)), 8)
+
+        path = self.reference / "run.json"
+        reference = json.loads(path.read_text(encoding="utf-8"))
+        gpu = reference["environment"]["gpu"] | {"name": "NVIDIA RTX A6000", "capability": [8, 6]}
+        _write_json(path, reference | {"config": plan_runs("a6000")[0],
+                                       "environment": reference["environment"] | {"gpu": gpu}})
+        with self.assertRaisesRegex(ValueError, "4070ti"):
+            prepare_pairs(self.reference, self.candidate, self.manifest, self.out)
+
+    def test_versions_change_comparison_identity(self):
+        ids = prepare_pairs(self.reference, self.candidate, self.manifest, self.out)
+        path = self.candidate / "run.json"
+        candidate = json.loads(path.read_text(encoding="utf-8"))
+        for environment in (candidate["environment"] | {"torch_cuda": "13.2"},
+                            candidate["environment"] | {"packages": {"torch": "2.12.0"}}):
+            with self.subTest(environment=environment):
+                _write_json(path, candidate | {"environment": environment})
+                regenerated = prepare_pairs(self.reference, self.candidate, self.manifest, self.out)
+                self.assertTrue(set(ids).isdisjoint(regenerated))
+
+    def test_rendered_audio_changes_comparison_identity(self):
+        def changed_render(path, waveform, rate):
+            save_wav(path, waveform + 0.01, rate)
+
+        regenerated = self.root / "regenerated"
+        with patch("benchmarks.listening.random.choice", return_value="reference"):
+            ids = prepare_pairs(self.reference, self.candidate, self.manifest, self.out)
+            with patch("benchmarks.listening.save_wav", side_effect=changed_render):
+                regenerated_ids = prepare_pairs(self.reference, self.candidate, self.manifest, regenerated)
+        self.assertTrue(set(ids).isdisjoint(regenerated_ids))
+        submitted = self.root / "reviews.json"
+        _write_json(submitted, {pair_id: _review("same") for pair_id in ids})
+        expected, reviews = read_reviews(self.reference, self.candidate, self.manifest, regenerated, submitted)
+        self.assertEqual(listening_status(expected, reviews), "pending")
 
     def test_reference_may_cover_more_songs_than_candidate(self):
         record = self.reference / "run.json"
