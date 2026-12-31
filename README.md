@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://arxiv.org/abs/2612.27694"><img src="assets/badge-arxiv.svg" alt="arXiv: 2612.27694" height="22"></a>
   <a href="https://huggingface.co/facebook/stem-fission"><img src="assets/badge-huggingface.svg" alt="Hugging Face Weights" height="22"></a>
-  <a href="https://stemfission.com/"><img src="assets/badge-demos.svg" alt="Website Demos" height="22"></a>
+  <a href="https://stemfission.com/"><img src="assets/badge-demos.svg" alt="Website Examples" height="22"></a>
   <a href="LICENSE"><img src="assets/badge-license.svg" alt="License: MIT" height="22"></a>
 </p>
 
