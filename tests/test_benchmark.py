@@ -7,8 +7,13 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from benchmarks.run import baseline_report, load_for_run, measure, plan_runs, timing_summary, validate_run
+from benchmarks.run import (
+    _baseline, _profile, baseline_report, load_for_run, measure, plan_runs, timing_summary, validate_run,
+)
 from stem_fission.audio import load_audio, save_wav
+from stem_fission.encoder import AudioEncoder, EncoderConfig
+from stem_fission.pipeline import StemSeparator
+from stem_fission.separator import SpectralAttention
 
 
 class RunPlanTests(unittest.TestCase):
@@ -113,6 +118,76 @@ class MeasurementTests(unittest.TestCase):
             run = measure(config, out / "missing.json", out)
         self.assertEqual(run["status"], "error")
         self.assertIn("canonical baseline", run["error"]["message"])
+
+    def test_laptop_baseline_requires_4070_ti_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            candidate = plan_runs("5060-laptop")[0] | {"baseline_dir": root}
+            run = {"source_commit": "synthetic", "weights": {}}
+            for device in ("a6000", "4070ti"):
+                record = run | {"status": "ok", "config": plan_runs(device)[0]}
+                (root / "run.json").write_text(json.dumps(record), encoding="utf-8")
+                if device == "a6000":
+                    with self.assertRaisesRegex(ValueError, "4070ti"):
+                        _baseline(candidate, run)
+                else:
+                    _, baseline = _baseline(candidate, run)
+                    self.assertEqual(baseline["config"]["target"], "4070ti")
+
+    def test_baseline_declines_quality_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            candidate = plan_runs("4070ti")[1] | {"quality": "high", "overlap": 2, "baseline_dir": root}
+            run = {"source_commit": "synthetic", "weights": {}}
+            record = run | {"status": "ok", "config": plan_runs("4070ti")[0]}
+            (root / "run.json").write_text(json.dumps(record), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "quality"):
+                _baseline(candidate, run)
+
+    def test_profile_directory_is_reserved_before_model_loading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"songs": [
+                {"id": "Profile", "genre": "synthetic", "source": "source.wav"},
+            ]}), encoding="utf-8")
+            with patch("benchmarks.run.torch.cuda.is_available", return_value=False) as cuda_available:
+                report = measure(plan_runs("4070ti")[0], manifest, root / "out")
+            self.assertRegex(report["error"]["message"], "reserved.*Profile")
+            cuda_available.assert_not_called()
+
+    def test_profile_separates_sdpa_projections_and_ffn(self):
+        class ProbeSeparator(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attention = SpectralAttention(8, 1, 2, 2)
+
+            def _estimate(self, mixture):
+                result = self.attention(mixture[:, None, :, :8])
+                return mixture.unsqueeze(1).expand(-1, 3, -1, -1) * result.mean()
+
+            def forward(self, mixture, features, passes):
+                for _ in range(passes):
+                    estimate = self._estimate(mixture)
+                return estimate
+
+        model = StemSeparator(
+            AudioEncoder(EncoderConfig(dim=128, depth=1, heads=8)),
+            {("vocals", "drums", "bass"): ProbeSeparator()},
+            ("vocals", "drums", "bass", "other"),
+            residual="other",
+            passes=3,
+            overlap=4,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.wav"
+            save_wav(source, torch.zeros(2, 200), 44100)
+            stages = _profile(model, source, root / "profile")["timings"]
+        self.assertNotIn("attention", stages)
+        self.assertEqual(stages["sdpa"]["calls"], 4)
+        self.assertEqual(stages["attention_projection"]["calls"], 8)
+        self.assertEqual(stages["ffn"]["calls"], 12)
 
     def test_measure_writes_timed_and_boundary_outputs_using_wave_io(self):
         config = plan_runs("4070ti")[0]

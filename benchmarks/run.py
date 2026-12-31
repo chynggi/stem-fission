@@ -288,6 +288,8 @@ def _songs(manifest: Path) -> list[dict]:
     ids = set()
     for song in songs:
         name = song["id"]
+        if name.lower() == "profile":
+            raise ValueError(f"reserved song ID {name!r}")
         if not re.fullmatch("[A-Za-z0-9_-]+", name) or name.lower() in ids:
             raise ValueError(f"invalid or duplicate song ID {name!r}")
         ids.add(name.lower())
@@ -347,6 +349,12 @@ def _baseline(config: dict, run: dict) -> tuple[Path | None, dict | None]:
     if (reference["status"] != "ok" or not canonical["baseline"]
             or any(reference_config.get(key) != value for key, value in canonical.items())):
         raise ValueError("baseline_dir must point to a successful canonical baseline run")
+    if config["target"] == "5060-laptop" and reference_config["target"] != "4070ti":
+        raise ValueError("the 5060-laptop requires the 4070ti baseline output")
+    candidate = config | {"stems": list(config["stems"])}
+    for key in ("model", "quality", "stems", "passes", "overlap"):
+        if reference_config[key] != candidate[key]:
+            raise ValueError(f"baseline {key} differs from the candidate")
     if reference["source_commit"] != run["source_commit"]:
         raise ValueError("baseline source revision differs from the candidate")
     for name, weight in run["weights"].items():
@@ -582,24 +590,29 @@ def _profile(model: StemSeparator, source: Path, directory: Path) -> dict:
                 _mark_separator(stack, separator, name)
         for root in roots.values():
             for name, module in root.named_modules():
-                leaf = name.rsplit(".", 1)[-1]
+                parent, _, leaf = name.rpartition(".")
                 if leaf.startswith("feed_forward"):
                     _mark(stack, module, "forward", "ffn")
-                elif leaf in {"attention", "qkv", "attention_out"}:
-                    _mark(stack, module, "forward", "attention")
+                elif (leaf in {"qkv", "attention_out", "key_value"}
+                      or (parent.rsplit(".", 1)[-1] == "attention" and leaf in {"out", "gate"})):
+                    _mark(stack, module, "forward", "attention_projection")
         paths = _wav_paths(directory / "stems")
         with torch.profiler.profile(activities=activities) as profiler:
             _separate_file(model, source, paths, profile=True)
     trace = directory / "trace.json"
     profiler.export_chrome_trace(str(trace))
     operators = profiler.key_averages()
-    stages = {event.key.removeprefix("benchmark/"): {
+    operator_stages = {
+        "aten::scaled_dot_product_attention": "sdpa",
+        "aten::stft": "aten::stft",
+        "aten::istft": "aten::istft",
+        "aten::convolution": "aten::convolution",
+    }
+    stages = {operator_stages.get(event.key, event.key.removeprefix("benchmark/")): {
         "calls": event.count,
         "cpu_seconds": event.cpu_time_total / 1e6,
         "device_seconds": event.device_time_total / 1e6,
-    } for event in operators if event.key.startswith("benchmark/") or event.key in {
-        "aten::stft", "aten::istft", "aten::convolution"
-    }}
+    } for event in operators if event.key.startswith("benchmark/") or event.key in operator_stages}
     events = profiler.events()
     # Keep attribution to direct operators in the song/chunk scopes. Nested
     # encoder or separator operations have their own scopes in the same trace.
