@@ -125,6 +125,48 @@ class EncoderTest(unittest.TestCase):
 
 
 class StemSeparatorTest(unittest.TestCase):
+    def test_batch_matches_single(self) -> None:
+        cases = (
+            (CHUNK_LENGTH - 1, SAMPLE_RATE, 1, 2, True, ("vocals",), [1, 1]),
+            (CHUNK_LENGTH, SAMPLE_RATE, 2, 4, False, ("drums",), [1]),
+            (CHUNK_LENGTH + 1, SAMPLE_RATE, 2, 4, False, ("vocals", "drums"), [2]),
+            (3 * CHUNK_LENGTH, SAMPLE_RATE, 2, 2, False, ("other",), [2, 2, 1]),
+            (24 * 48000 + 100, 48000, 1, 4, True, ("vocals", "other"), [2] * 7 + [1, 1]),
+        )
+        for samples, sample_rate, channels, overlap, extend_edges, stems, batch_sizes in cases:
+            with self.subTest(samples=samples, sample_rate=sample_rate, stems=stems):
+                song = torch.randn(channels, samples)
+                separators = {("vocals",): Identity(), ("drums",): Identity()}
+                options = dict(residual="other", overlap=overlap, extend_edges=extend_edges)
+                single = StemSeparator(NoFeatures(), separators, stems, **options).separate(song, sample_rate)
+                encoder = NoFeatures()
+                encoded = []
+                encoder.register_forward_pre_hook(lambda module, inputs: encoded.append(inputs[0].shape))
+                batched = StemSeparator(encoder, separators, stems, chunk_batch_size=2, **options).separate(
+                    song, sample_rate
+                )
+                torch.testing.assert_close(batched, single)
+                self.assertEqual(list(batched), list(stems))
+                self.assertEqual([shape[0] for shape in encoded], batch_sizes)
+                self.assertTrue(all(shape[-1] == CHUNK_LENGTH for shape in encoded if shape[0] > 1))
+
+    def test_batch_cancel(self) -> None:
+        encoder = NoFeatures()
+        encoded = []
+        encoder.register_forward_pre_hook(lambda module, inputs: encoded.append(inputs[0].shape))
+        separator = StemSeparator(encoder, {("a",): Identity()}, ["a"], extend_edges=False, chunk_batch_size=2)
+        updates = []
+
+        def report(done, total):
+            updates.append((done, total))
+            if done == 1:
+                raise InterruptedError
+
+        with self.assertRaises(InterruptedError):
+            separator.separate(torch.zeros(2, 3 * CHUNK_LENGTH), SAMPLE_RATE, progress=report)
+        self.assertEqual(updates, [(0, 5), (1, 5)])
+        self.assertEqual(encoded, [torch.Size((2, 2, CHUNK_LENGTH))])
+
     def test_chunk_progress_and_interruption(self) -> None:
         separator = StemSeparator(NoFeatures(), {("a",): Identity()}, ["a"], extend_edges=False)
         song = torch.randn(2, 2 * CHUNK_LENGTH)
@@ -189,6 +231,16 @@ class StemSeparatorTest(unittest.TestCase):
             StemSeparator.from_pretrained("v1-Small", stems=["vocals", "guitar"])
         with self.assertRaisesRegex(ValueError, "at least one stem"):
             StemSeparator.from_pretrained("v1-Small", stems=[])
+
+    def test_rejects_nonpositive_chunk_batch_size(self) -> None:
+        for size in (0, -1):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, "chunk_batch_size"):
+                    StemSeparator(NoFeatures(), {("a",): Identity()}, ["a"], chunk_batch_size=size)
+                with patch("stem_fission.pipeline.load_pretrained") as load:
+                    with self.assertRaisesRegex(ValueError, "chunk_batch_size"):
+                        StemSeparator.from_pretrained("v1-Small", chunk_batch_size=size, device="cpu")
+                    load.assert_not_called()
 
 
 class ModelsTest(unittest.TestCase):

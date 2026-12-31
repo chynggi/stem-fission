@@ -5,6 +5,7 @@
 
 """Separation of whole songs."""
 
+from bisect import bisect_right
 from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
@@ -27,13 +28,13 @@ QUALITY = {"medium": (1, 2), "high": (3, 2), "highest": (3, 4)}
 class StemSeparator:
     """Separates songs of any length into stems.
 
-    A song is cut into overlapping 8-second chunks that are separated one at a time
-    and cross-faded back together.
+    A song is cut into overlapping 8-second chunks that are separated and cross-faded back together.
 
     Attributes:
         stems: Names of the stems returned by :meth:`separate`.
         passes: Refinement passes per chunk. Only v1-Large refines its estimates.
         overlap: Number of chunks that cover each sample.
+        chunk_batch_size: Number of full-length chunks to separate at once.
     """
 
     def __init__(
@@ -46,7 +47,10 @@ class StemSeparator:
         extend_edges: bool = True,
         passes: int = 1,
         overlap: int = 2,
+        chunk_batch_size: int = 1,
     ) -> None:
+        if chunk_batch_size < 1:
+            raise ValueError("chunk_batch_size must be at least 1")
         self.encoder = encoder
         self.separators = separators
         self.stems = tuple(stems)
@@ -54,6 +58,7 @@ class StemSeparator:
         self.extend_edges = extend_edges
         self.passes = passes
         self.overlap = overlap
+        self.chunk_batch_size = chunk_batch_size
 
     @classmethod
     def from_pretrained(
@@ -65,6 +70,7 @@ class StemSeparator:
         device: str | torch.device | None = None,
         dtype: torch.dtype | None = None,
         weights_dir: str | Path | None = None,
+        chunk_batch_size: int = 1,
     ) -> "StemSeparator":
         """Loads a released model, downloading its weights on first use.
 
@@ -77,7 +83,10 @@ class StemSeparator:
             dtype: Defaults to bfloat16 on CUDA and to float32 otherwise.
             weights_dir: Directory that holds the weights or that they are downloaded to,
                 by default PyTorch's hub directory.
+            chunk_batch_size: Number of full-length chunks to separate at once. Defaults to 1.
         """
+        if chunk_batch_size < 1:
+            raise ValueError("chunk_batch_size must be at least 1")
         spec = MODELS[model]
         passes, overlap = QUALITY[spec.default_quality if quality is None else quality]
         stems = spec.stems if stems is None else tuple(stems)
@@ -103,6 +112,7 @@ class StemSeparator:
             extend_edges=spec.extend_edges,
             passes=passes,
             overlap=overlap,
+            chunk_batch_size=chunk_batch_size,
         )
 
     @property
@@ -116,7 +126,8 @@ class StemSeparator:
         """Separates ``waveform`` [channels, samples] into stereo stems of the same length and sample rate.
 
         Mono input is treated as stereo with two equal channels.
-        progress receives (completed chunks, total chunks) before inference and after each chunk.
+        progress receives (completed chunks, total chunks) before inference and after each chunk is accumulated.
+        When batching, inference for the entire batch finishes before its first chunk is reported.
         """
         if waveform.ndim != 2 or waveform.shape[0] not in (1, CHANNELS) or waveform.shape[1] == 0:
             raise ValueError(f"expected a mono or stereo waveform [channels, samples], got {list(waveform.shape)}")
@@ -159,16 +170,32 @@ class StemSeparator:
         names = [stem for stems in self.separators for stem in stems]
         total = torch.zeros(len(names), *mixture.shape)
         weight = torch.zeros(mixture.shape[-1])
+        batch_size = self.chunk_batch_size
+        batched_count = 0
+        if batch_size > 1:
+            full_count = bisect_right(starts, mixture.shape[-1] - CHUNK_LENGTH)
+            batched_count = full_count - full_count % batch_size
         if progress is not None:
             progress(0, len(starts))
-        for done, start in enumerate(starts, 1):
+        for index, start in enumerate(starts):
             end = min(start + CHUNK_LENGTH, mixture.shape[-1])
             window = self._window(end - start, first=start == 0, last=end == mixture.shape[-1])
-            estimates = window * self._separate_chunk(mixture[:, start:end].to(self.device))
+            if index < batched_count:
+                batch_index = index % batch_size
+                if batch_index == 0:
+                    batch_starts = starts[index : index + batch_size]
+                    chunks = torch.stack([mixture[:, offset : offset + CHUNK_LENGTH] for offset in batch_starts])
+                    batch = self._separate_batch(chunks.to(self.device))
+                    del chunks
+                estimates = window * batch[batch_index]
+                if batch_index == batch_size - 1:
+                    del batch
+            else:
+                estimates = window * self._separate_chunk(mixture[:, start:end].to(self.device))
             total[..., start:end] += estimates.cpu()
             weight[start:end] += window.cpu()
             if progress is not None:
-                progress(done, len(starts))
+                progress(index + 1, len(starts))
         return dict(zip(names, (total / weight)[..., padding : padding + samples]))
 
     def _window(self, length: int, first: bool, last: bool) -> Tensor:
@@ -190,3 +217,9 @@ class StemSeparator:
         chunk = F.pad(chunk, (0, CHUNK_LENGTH - samples), mode=mode)
         estimates = [separator(chunk, features, self.passes) for separator in self.separators.values()]
         return torch.cat(estimates, dim=1)[0, ..., :samples]
+
+    def _separate_batch(self, chunks: Tensor) -> Tensor:
+        """Separates full-length chunks [batch, channels, samples] into [batch, stems, channels, samples]."""
+        features = self.encoder(chunks)
+        estimates = [separator(chunks, features, self.passes) for separator in self.separators.values()]
+        return torch.cat(estimates, dim=1)
